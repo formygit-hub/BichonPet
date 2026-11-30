@@ -462,6 +462,7 @@ def paste_rgba(canvas, im, pos):
 # ---------------------------------------------------------------- 桌宠核心
 class Pet:
     FLOOR_Y = 431
+    PUSH_SHOVES = (0.52, 0.92, 1.32)     # 推窗口：三下发力（与窗口位移一格格对齐）
     RUN_BOTTOM = 424          # 跑动时站在键盘前面，脚落在桌面附近                     # 球在地面滚动时的中心高度
     BALL_X_IN = 512                   # 球从右侧画外滚进来
     BALL_X_STOP = 366                 # 第一次停在狗爪前
@@ -498,6 +499,8 @@ class Pet:
             "hold": [load_sprite("hold_0", None, crop=False)],
             # 起身转身：正面坐姿 → 侧身压低，2 帧（正常/反过来用都行）
             "turn": [load_sprite(f"turn_{i}", None, crop=False) for i in range(2)],
+            # 推窗口：双爪前伸顶住的发力帧
+            "push": [load_sprite("push_0", None, crop=False)],
         }
         self.fig_flip = {k: [im.transpose(Image.FLIP_LEFT_RIGHT) for im in v]
                          for k, v in self.figs.items()}
@@ -508,7 +511,11 @@ class Pet:
         # 跑动组站在键盘前面，站立组站在键盘后面
         self.fig_bottom = {"run": self.RUN_BOTTOM, "chase": self.RUN_BOTTOM,
                            "pounce": self.RUN_BOTTOM, "beg": DOG_BOTTOM,
-                           "hold": DOG_BOTTOM, "turn": self.RUN_BOTTOM}
+                           "hold": DOG_BOTTOM, "turn": self.RUN_BOTTOM,
+                           "push": DOG_BOTTOM}
+        # 坐姿（idle）脚底落在哪条线上：推窗口等"站着不动"的动作都对齐到这里
+        idle_im = self.sprites["idle"]
+        self.ground = DOG_BOTTOM - (idle_im.height - alpha_bottom(idle_im))
 
         self.paw = load_sprite("paw", 32)      # 和键帽差不多大
         self.paw_flip = self.paw.transpose(Image.FLIP_LEFT_RIGHT)
@@ -540,6 +547,7 @@ class Pet:
         self.stroll = None
         self.motion = {"dx": DOG_CENTER, "run": False, "face": 1, "jump": 0.0, "bob": 0.0}
         self.mischief_until = 0.0
+        self.push = None              # 推窗口动画状态（瞄准/抬爪/发力/收势）
         self.exiting = False
         self.canvas = Image.new("RGBA", (BASE_W, BASE_H), (0, 0, 0, 0))
         self.alpha_small = None
@@ -628,6 +636,9 @@ class Pet:
 
         # 键帽飘字清理
         self.keycaps = [k for k in self.keycaps if now - k["t0"] < 0.75]
+        # 推窗口动画收尾
+        if self.push and now - self.push["t0"] > 2.20:
+            self.push = None
         # 两只爪子朝目标滑
         self._paws_update(now)
 
@@ -663,7 +674,7 @@ class Pet:
         self._draw_keycaps(canvas, now)
         self._draw_ball(canvas, now)
         if (self.kb_alpha > 0.0 and not self.sleeping and not front
-                and self.fetch is None and self.stroll is None):
+                and self.fetch is None and self.stroll is None and self.push is None):
             self._draw_paws(canvas, now)
         self._draw_effects(canvas, now)
 
@@ -687,6 +698,41 @@ class Pet:
             bx = DOG_CENTER - body.width / 2
             by = BASE_H - 8 - body.height + math.sin(t * 1.6) * 1.2
             return body, bx, by
+        if self.push:
+            pt = now - self.push["t0"]
+            idle = self.sprites["idle"]
+            pu = self.figs["push"][0]
+            py = self.ground - self.foot["push"]
+            iy = self.ground - alpha_bottom(idle)
+            ix = m["dx"] - idle.width / 2
+            px = m["dx"] - pu.width / 2
+            if pt < 0.34:                             # 0 坐好，注意到那个窗口
+                return idle, ix, iy
+            if pt < 0.46:                             # 1 蓄力：坐姿往下一沉（脚不动）
+                k = (pt - 0.34) / 0.12
+                h2 = round(idle.height * (1 - 0.045 * k))
+                w2 = round(idle.width * (1 + 0.025 * k))
+                sq = idle.resize((w2, h2), Image.BILINEAR)
+                foot = alpha_bottom(idle)
+                return sq, m["dx"] - w2 / 2, self.ground - foot * (h2 / idle.height)
+            if pt < 1.72:                             # 2 三下：顶住 → 压 → 松，跟着窗口一起走
+                press = 0.0
+                for st in self.PUSH_SHOVES:
+                    if st <= pt < st + 0.30:
+                        k = (pt - st) / 0.30
+                        press = 2.6 * math.sin(math.pi * k)
+                        break
+                tremble = math.sin(pt * 46.0) * 0.7
+                by = py + press - 1.4 + tremble
+                if press > 0.15:                      # 发力时身体压扁一点（脚不动）
+                    k = press / 2.6
+                    w2 = round(pu.width * (1 + 0.014 * k))
+                    h2 = round(pu.height * (1 - 0.020 * k))
+                    squashed = pu.resize((w2, h2), Image.BILINEAR)
+                    by = py + self.foot["push"] * (1 - h2 / pu.height) + press - 1.4 + tremble
+                    return squashed, m["dx"] - w2 / 2, by
+                return pu, px, by
+            return idle, ix, iy                       # 3 收爪回坐姿，装无辜
         if m.get("fig"):
             name = m["fig"]
             frames = self.fig_flip[name] if m.get("face", 1) < 0 else self.figs[name]
@@ -986,6 +1032,20 @@ class Pet:
             d = ImageDraw.Draw(im)
             d.polygon([(10, 1), (18, 18), (2, 18)], fill=(150, 200, 240, 230), outline=COL_OUTLINE)
             paste_rgba(canvas, im, (DOG_CENTER + 40, 190))
+        # 推窗口发力时，爪子两侧蹭出的小气痕（只在身体外面，不糊脸）
+        if self.push:
+            pt = now - self.push["t0"]
+            for st in self.PUSH_SHOVES:
+                age = pt - st
+                if 0.0 <= age < 0.26:
+                    k = age / 0.26
+                    a2 = int(120 * (1 - k))
+                    for sgn in (-1, 1):
+                        cx2 = DOG_CENTER + sgn * (78 + 16 * k)
+                        cy2 = 352 - 10 * k
+                        im = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+                        ImageDraw.Draw(im).line([(2, 7), (12, 7)], fill=(176, 172, 168, a2), width=2)
+                        paste_rgba(canvas, im, (round(cx2 - 7), round(cy2 - 7)))
 
     # ------------------------------------------------------------ 绘制到窗口
     def blit(self, img):
@@ -1038,7 +1098,17 @@ class Pet:
         self.last_input = now_t()
 
     def do_mischief(self):
-        """推一下离得最近的窗口，然后装作很无辜。"""
+        """推一下离得最近的窗口：盯 → 抬爪顶住 → 一下一下推走 → 收爪装无辜。
+
+        以前是瞬间把窗口搬走（SetWindowPos 一次跳 56px），看着像窗口自己闪了一下。
+        现在拆成四段：
+          0.00~0.55s  抬爪蓄力（beg_0/beg_1 交替，爪子一点点抬高）
+          0.55~1.70s  顶住发力（push_0 那张双爪前伸的帧，身体随发力抖动）
+          0.60~1.60s  窗口按三次方缓出逐帧移动（每 16ms 一格），不是瞬移
+          1.70~2.10s  收爪回坐姿，冒汗滴、装无辜
+        """
+        if self.push or self.fetch or self.stroll:
+            return
         self.sleeping = False
         targets = []
         pet_rect = (self.win_x, self.win_y)
@@ -1047,6 +1117,8 @@ class Pet:
             if hwnd == self.hwnd or not user32.IsWindowVisible(hwnd):
                 return True
             if user32.IsIconic(hwnd):
+                return True
+            if user32.IsZoomed(hwnd):          # 最大化的窗口推不动，跳过
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length == 0:
@@ -1070,12 +1142,65 @@ class Pet:
         if not targets:
             self.do_bark()
             return
+
         _, hwnd, rect = min(targets, key=lambda x: x[0])
-        nx = rect.left + 56
-        ny = rect.top + 40
-        user32.SetWindowPos(hwnd, 0, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
-        self.mischief_until = now_t() + 1.4
-        self.do_bark(500)
+        # 往"远离狗"的方向推：窗口在狗左边就往左推，在上边就往上推
+        sw = user32.GetSystemMetrics(0)
+        sh = user32.GetSystemMetrics(1)
+        cx = (rect.left + rect.right) / 2
+        cy = (rect.top + rect.bottom) / 2
+        dog_cx = self.win_x + self.w / 2
+        dog_cy = self.win_y + self.h / 2
+        dist = 78 * self.scale
+        sx = 1 if cx >= dog_cx else -1
+        sy = 1 if cy >= dog_cy else -1
+        nx = int(round(rect.left + sx * dist))
+        ny = int(round(rect.top + sy * dist * 0.75))
+        nx = max(-rect.right + rect.left + 40, min(nx, sw - 40))       # 别整块推出屏幕
+        ny = max(0, min(ny, sh - 60))
+        x0, y0 = rect.left, rect.top
+
+        now = now_t()
+        self.push = {"t0": now, "hwnd": hwnd, "x0": x0, "y0": y0, "x1": nx, "y1": ny}
+        self.mischief_until = now + 2.35
+        self.last_input = now
+        threading.Thread(target=self._push_window,
+                         args=(hwnd, x0, y0, nx, ny, 0.66, 0.20, 3), daemon=True).start()
+        threading.Timer(1.80, lambda: self.do_bark(420)).start()
+
+    def _push_window(self, hwnd, x0, y0, x1, y1, delay, dur, steps):
+        """把外部窗口一格格推过去：每下 0.20s 缓出，下与下之间停一下。
+
+        每 ~16ms 一次 SetWindowPos，节奏和狗的第三段发力对齐，所以看着是
+        "顶一下、窗口挪一格"，而不是窗口自己滑走。
+        """
+        t0 = now_t()
+        gap = 0.40                          # 与 PUSH_SHOVES 的间隔一致
+        while True:
+            el = now_t() - t0 - delay
+            if el < 0:
+                time.sleep(0.01)
+                continue
+            if el >= gap * (steps - 1) + dur + 0.06:
+                try:
+                    user32.SetWindowPos(hwnd, 0, x1, y1, 0, 0,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                except Exception:
+                    pass
+                return
+            i = min(steps - 1, int(el / gap))
+            k = (el - i * gap) / dur
+            k = 0.0 if k < 0 else (1.0 if k > 1 else k)
+            e = (i + (1 - (1 - k) ** 3)) / steps   # 已推完 i 格 + 这一格的进度
+            if e > 1.0:
+                e = 1.0
+            try:
+                user32.SetWindowPos(hwnd, 0, round(x0 + (x1 - x0) * e),
+                                    round(y0 + (y1 - y0) * e), 0, 0,
+                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+            except Exception:
+                return
+            time.sleep(0.016)
 
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
