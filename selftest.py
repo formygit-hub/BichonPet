@@ -2,7 +2,6 @@
 """无窗口逻辑自测：摸头灵敏度、装扮切换、牌子/气泡、各工具状态。"""
 import os
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pet as P
@@ -275,7 +274,11 @@ check("菜单按上次选的分钟数写", p._pomo_label() == "番茄钟：开 4
 
 p.do_pomodoro(45)
 check("开 45 分钟就真跑 45 分钟", abs(p.tomato["total"] - 2700) < 1)
-_left0 = int(P.math.ceil(p.tomato["end"] - P.now_t()))
+# 用番茄钟自己记录的 start，而不是再调一次 now_t()（中间夹着 save_config
+# 落盘 IO，两次墙钟采样可能跨过 1~2 秒）。另外 end-start 是浮点减法，
+# 结果可能是 2700.0000000000005，用 ceil 会变成 2701 —— 这里要的是
+# "内部计时首帧是整分钟"，用 round 才对。
+_left0 = int(round(p.tomato["end"] - p.tomato["start"]))
 check("倒计时首帧是整分钟（45:00）", _left0 == 2700)
 check("开着时菜单变“关”并报剩余", p._pomo_label().startswith("番茄钟：关（还剩 44:5") or p._pomo_label().startswith("番茄钟：关（还剩 45:0"))
 p.toggle_pomodoro()
@@ -316,9 +319,12 @@ p.update(p._todo_pending + 0.05)
 check("1.1 秒后翻到下一条", p.bubble is not None and p.bubble["text"] == "把 README 补完")
 os.remove(_tf)
 
-# 12) 多屏取屏幕工作区
-r = P.PetWindow._desktop_rect(None)
-check("多屏工作区能取到", bool(r) and r[2] - r[0] > 100)
+# 12) 多屏取屏幕工作区（非 Windows 上 Win32 走空桩，没有真实显示器可测）
+if P._win32.IS_WINDOWS:
+    r = P.PetWindow._desktop_rect(None)
+    check("多屏工作区能取到", bool(r) and r[2] - r[0] > 100)
+else:
+    print("  skip 多屏工作区能取到（非 Windows 平台无真实显示器）")
 
 # 13) 装扮跟随鼠标转头
 _M = {"dx": P.DOG_CENTER, "fig": None, "face": 1, "jump": 0.0, "bob": 0.0}

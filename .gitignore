@@ -9,6 +9,17 @@ dist/
 build/
 *.spec
 
+# v3：用户数据副产物、缓存与测试产物
+tools/_cache/
+config.json.bak
+config.json.corrupt.*
+config.json.tmp
+todo.txt.tmp
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
 # 编辑器 / 系统
 .vscode/
 .idea/

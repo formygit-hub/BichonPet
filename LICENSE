@@ -1,0 +1,38 @@
+MIT License
+
+Copyright (c) 2026 BichonPet contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------
+关于灵感来源与第三方材料
+
+本仓库的「键盘上的小动物跟你一起打字」玩法，灵感来自开源桌宠
+Clack-Clack（github.com/Chingyim/Clack-Clack）。这是一次致敬性质的狗版重做：
+
+* 源码为独立实现，未复制、改写或链接 Clack-Clack 的代码；
+* assets/ 下的形象帧、装扮、木牌、气泡、爪垫、绒球，以及 sounds/ 下的
+  音效，均为本项目另行生成，不含来自该项目的美术或音频；
+* 本仓库不包含 Clack-Clack 或其依赖的二进制文件、字体、图标；
+* 若你打算基于本项目做二次分发，请同时自行核对上游项目当时的许可证
+  与署名要求，本文件不对第三方仓库的授权状态作任何断言。
+
+运行时会从操作系统字体目录加载中英文字体（微软雅黑 / Arial 等），
+这些字体不随本仓库分发，其使用受各自许可约束。Pillow 与 numpy 分别遵循
+其自身的开源许可证。

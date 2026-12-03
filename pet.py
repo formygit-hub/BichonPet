@@ -2,10 +2,12 @@
 """比熊桌宠：一只跟随键鼠动作的 Windows 桌面宠物。
 
 纯 Python + Pillow 实现：Win32 分层窗口（逐像素透明 + 置顶 + 空白处穿透），
-30fps 渲染线程，GetAsyncKeyState / GetCursorPos 轮询键鼠，无第三方 GUI 依赖。
+30Hz 状态更新 + 自适应渲染帧率，GetAsyncKeyState / GetCursorPos 轮询键鼠，
+无第三方 GUI 依赖。Win32 声明、配置、字体、菜单等支撑代码见 bichon/ 包。
 """
+from __future__ import annotations
+
 import ctypes
-import json
 import math
 import os
 import random
@@ -15,273 +17,92 @@ import time
 import traceback
 from ctypes import wintypes
 
-import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+from bichon import __version__ as APP_VERSION
+from bichon import (ambient as _ambient, config_store as _cfg_store, dpi as _dpi,
+                    fullscreen as _fullscreen, input_poll as _input_poll,
+                    logging_util as _logutil, menu as _menu, paths as _paths,
+                    pomodoro as _pomodoro, render as _render, sound as _sound,
+                    todo as _todo, todo_input as _todo_input)
+from bichon.fonts import (FONT_SMALL, FONT_KEY, FONT_KEY_S, FONT_CN, FONT_CN_S,
+                          FONT_CN_B, FONT_CN_BB, FONT_CN_T, FONT_NUM)
+# 显式列出依赖的 Win32 名字：静态检查可验证，不会出现 import * 的隐式命名冲突
+from bichon.win32_api import (
+    AC_SRC_ALPHA, AC_SRC_OVER, AppBarData, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, ERROR_ALREADY_EXISTS, HINST,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM,
+    MF_POPUP,
+    MF_SEPARATOR,
+    MF_STRING, MONITORINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP_SHOW, WM_CLOSE, WM_DESTROY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSEXW, WNDPROC, WS_EX_TOPMOST_FLAGS, WS_POPUP,
+    gdi32, shell32, user32,
+)
+from bichon import win32_api as _win32
+
 
 def now_t():
     """动画的时间基准：走 monotonic，系统对时/睡眠唤醒都不会把动作打乱。"""
     return time.monotonic()
-import winsound
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-# ---------------------------------------------------------------- 基础路径与配置
-# 源码运行：素材、配置都在脚本旁边；
-# 单文件 exe（PyInstaller onefile）：素材被打包进临时解包目录，配置/日志必须写在 exe 旁边。
-if getattr(sys, "frozen", False):
-    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
-    RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
-else:
-    APP_DIR = os.path.dirname(os.path.abspath(__file__))
-    RES_DIR = APP_DIR
-ASSETS = os.path.join(RES_DIR, "assets")
-SOUNDS = os.path.join(RES_DIR, "sounds")
-CONFIG_PATH = os.path.join(APP_DIR, "config.json")
-LOG_PATH = os.path.join(APP_DIR, "pet.log")
 
-DEFAULT_CONFIG = {
-    "scale": 1.0,
-    "sound_key": True,
-    "sound_bark": True,
-    "show_keyboard": True,
-    "sleep_minutes": 2,
-    "pos": [0, 0],           # [0, 0] 表示自动贴工作区右下角
-    "autostart": False,
-    # --- 互动/养成 ---
-    "pet_count": 0,          # 被摸头次数
-    "ball_count": 0,         # 陪它玩球次数
-    "push_count": 0,         # 推窗口次数
-    "unlocked": [],          # 已解锁的小彩蛋
-    "mood": 0.62,            # 心情 0~1
-    "energy": 0.78,          # 精力 0~1
-    "hunger": 0.22,          # 饿 0~1
-    "last_seen": 0,          # 上次退出的时间戳（秒）
-    "birthday": "",          # 生日 MM-DD，留空则不过生日
-    "accessory": "auto",     # auto / none / hat / scarf / vest
-    # --- 小工具 ---
-    "pomodoro_minutes": 25,
-    "remind_on": False,      # 久坐提醒
-    "remind_minutes": 45,
-    "todo_on": False,        # 头顶待办气泡
-    "todo_file": "",         # 留空用同目录 todo.txt
-    "todo_index": 0,
-    "clock_on": True,        # 整点看表
-    "battery_on": True,      # 低电量叼充电线
-}
+# ---------------------------------------------------------------- 路径与配置
+# 只读资源在程序目录（或 PyInstaller 解包目录），可写数据一律在 %APPDATA%。
+ASSETS = _paths.assets_dir()
+SOUNDS = _paths.sounds_dir()
+APP_DIR = _paths.user_data_dir()          # 兼容旧引用：待办清单也放这里
+CONFIG_PATH = _cfg_store.config_path()
+LOG_PATH = _logutil.log_path()
+
+DEFAULT_CONFIG = _cfg_store.DEFAULT_CONFIG
+CONFIG_STATUS = {}                        # 启动时的配置修复/迁移说明
 
 
 def load_config():
-    cfg = dict(DEFAULT_CONFIG)
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg.update(json.load(f))
-    except Exception:
-        pass
+    cfg, status = _cfg_store.load()
+    CONFIG_STATUS.update(status)
     return cfg
 
 
 def save_config(cfg):
-    try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    """原子写；返回是否成功。调用点保持与旧版一致，不使用返回值。"""
+    return _cfg_store.save(cfg)
 
 
 CFG = load_config()
 
 
-def log(msg):
+def log(msg, level="INFO", key=None):
+    """分级 + 限流日志；旧代码所有 log(msg) 调用自动受益。"""
+    return _logutil.log(msg, level=level, key=key)
+
+
+def _as_uintptr(handle):
+    """HMENU 句柄转成 AppendMenuW 需要的整数，兼容不同 ctypes 返回类型。"""
+    if handle is None:
+        return 0
+    value = getattr(handle, "value", handle)
     try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(time.strftime("[%H:%M:%S] ") + str(msg) + "\n")
-    except Exception:
-        pass
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
-# ---------------------------------------------------------------- Win32 常量
-WS_POPUP = 0x80000000
-WS_EX_LAYERED = 0x00080000
-WS_EX_TOOLWINDOW = 0x00000080
-WS_EX_TOPMOST = 0x00000008
-WS_EX_TRANSPARENT = 0x00000020
-WS_EX_NOACTIVATE = 0x08000000
-WS_EX_TOPMOST_FLAGS = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
-
-HWND_TOPMOST = wintypes.HWND(-1)
-SWP_NOSIZE = 0x0001
-SWP_NOMOVE = 0x0002
-SWP_NOZORDER = 0x0004
-SWP_NOACTIVATE = 0x0010
-
-ULW_ALPHA = 0x00000002
-AC_SRC_OVER = 0x00
-AC_SRC_ALPHA = 0x01
-BI_RGB = 0x00000000
-DIB_RGB_COLORS = 0
-SRCCOPY = 0x00CC0020
-
-HTTRANSPARENT = -1
-HTCLIENT = 1
-
-WM_DESTROY = 0x0002
-WM_CLOSE = 0x0010
-WM_NCHITTEST = 0x0084
-WM_LBUTTONDOWN = 0x0201
-WM_LBUTTONUP = 0x0202
-WM_MOUSEMOVE = 0x0200
-WM_RBUTTONUP = 0x0205
-WM_NULL = 0x0000
-WM_APP = 0x8000
-
-VK_LBUTTON = 0x01
-VK_RBUTTON = 0x02
-
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-
-LRESULT = ctypes.c_longlong
-WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+def _last_error():
+    """ctypes.get_last_error 在非 Windows 平台不存在，做一层兜底。"""
+    getter = getattr(ctypes, "get_last_error", None)
+    return getter() if getter else 0
 
 
-class WNDCLASSEXW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.UINT),
-        ("style", wintypes.UINT),
-        ("lpfnWndProc", WNDPROC),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wintypes.HINSTANCE),
-        ("hIcon", wintypes.HICON),
-        ("hCursor", wintypes.HANDLE),
-        ("hbrBackground", wintypes.HBRUSH),
-        ("lpszMenuName", wintypes.LPCWSTR),
-        ("lpszClassName", wintypes.LPCWSTR),
-        ("hIconSm", wintypes.HICON),
-    ]
+def _win_error(code):
+    """ctypes.WinError 在非 Windows 平台不存在，退回普通 OSError。"""
+    factory = getattr(ctypes, "WinError", None)
+    return factory(code) if factory else OSError(f"Win32 error {code}")
 
-
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", ctypes.c_long),
-        ("biHeight", ctypes.c_long),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", ctypes.c_long),
-        ("biYPelsPerMeter", ctypes.c_long),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
-    ]
-
-
-class BITMAPINFO(ctypes.Structure):
-    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
-
-
-class BLENDFUNCTION(ctypes.Structure):
-    _fields_ = [
-        ("BlendOp", ctypes.c_ubyte),
-        ("BlendFlags", ctypes.c_ubyte),
-        ("SourceConstantAlpha", ctypes.c_ubyte),
-        ("AlphaFormat", ctypes.c_ubyte),
-    ]
-
-
-class AppBarData(ctypes.Structure):
-    """APPBARDATA，只用它问任务栏在屏幕哪一边占了多少（SHAppBarMessage）。"""
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("hWnd", wintypes.HWND),
-        ("uCallbackMessage", wintypes.UINT),
-        ("uEdge", wintypes.UINT),
-        ("rc", wintypes.RECT),
-        ("lParam", wintypes.LPARAM),
-    ]
-
-
-class SYSTEM_POWER_STATUS(ctypes.Structure):
-    """GetSystemPowerStatus，用来看电池还剩多少、有没有插着电。"""
-    _fields_ = [
-        ("ACLineStatus", ctypes.c_ubyte),
-        ("BatteryFlag", ctypes.c_ubyte),
-        ("BatteryLifePercent", ctypes.c_ubyte),
-        ("SystemStatusFlag", ctypes.c_ubyte),
-        ("BatteryLifeTime", wintypes.DWORD),
-        ("BatteryFullLifeTime", wintypes.DWORD),
-    ]
-
-
-class MONITORINFO(ctypes.Structure):
-    """GetMonitorInfo，取光标所在那块屏的范围。"""
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("rcMonitor", wintypes.RECT),
-        ("rcWork", wintypes.RECT),
-        ("dwFlags", wintypes.DWORD),
-    ]
-
-
-user32.MonitorFromPoint.restype = wintypes.HMONITOR
-user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
-user32.GetMonitorInfoW.restype = wintypes.BOOL
-user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
-user32.CreateWindowExW.restype = wintypes.HWND
-user32.CreateWindowExW.argtypes = [
-    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
-]
-user32.DefWindowProcW.restype = LRESULT
-user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.UpdateLayeredWindow.restype = wintypes.BOOL
-user32.UpdateLayeredWindow.argtypes = [
-    wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE),
-    wintypes.HDC, ctypes.POINTER(wintypes.POINT), wintypes.DWORD, ctypes.POINTER(BLENDFUNCTION),
-    wintypes.DWORD,
-]
-gdi32.CreateDIBSection.restype = wintypes.HBITMAP
-gdi32.CreateDIBSection.argtypes = [
-    wintypes.HDC, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
-    ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
-]
-# 句柄是 64 位指针，必须显式声明 restype，否则会被截断成 int
-gdi32.CreateCompatibleDC.restype = wintypes.HDC
-gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
-gdi32.SelectObject.restype = wintypes.HANDLE
-gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HANDLE]
-gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
-user32.CreatePopupMenu.restype = wintypes.HMENU
-user32.LoadCursorW.restype = wintypes.HANDLE
-user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
-user32.TrackPopupMenu.restype = ctypes.c_int
-user32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
-                                  ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
-user32.AppendMenuW.restype = wintypes.BOOL
-user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
-user32.SetWindowPos.restype = wintypes.BOOL
-user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
-user32.PostMessageW.restype = wintypes.BOOL
-user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.IsIconic.argtypes = [wintypes.HWND]
-user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.SetCapture.argtypes = [wintypes.HWND]
-user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-user32.EnumWindows.restype = wintypes.BOOL
-user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
-user32.GetSystemMetrics.restype = ctypes.c_int
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-HINST = kernel32.GetModuleHandleW(None)
 
 # ---------------------------------------------------------------- 画布布局
 BASE_W, BASE_H = 480, 470
@@ -432,18 +253,7 @@ for vk in range(0x70, 0x7C):          # F1-F12
 for vk in range(0x60, 0x6A):          # 小键盘数字
     VK_CHAR.setdefault(vk, chr(0x30 + vk - 0x60))
 
-FONT_SMALL = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 11)
-FONT_KEY = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 10)
-FONT_KEY_S = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 8)
-FONT_CN = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 15)
-FONT_CN_S = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 12)
-_FONT_BOLD_PATH = r"C:\Windows\Fonts\msyhbd.ttc"
-if not os.path.exists(_FONT_BOLD_PATH):
-    _FONT_BOLD_PATH = r"C:\Windows\Fonts\msyh.ttc"
-FONT_CN_B = ImageFont.truetype(_FONT_BOLD_PATH, 15)      # 牌子主标题
-FONT_CN_BB = ImageFont.truetype(_FONT_BOLD_PATH, 16)     # 气泡主文案（短句加粗更好认）
-FONT_CN_T = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 10)   # 气泡小提示
-FONT_NUM = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 21)  # 番茄钟大数字
+# 字体统一由 bichon.fonts 提供：多候选路径 + Pillow 内置兜底，见模块头部导入。
 
 
 def key_rect(ch):
@@ -531,6 +341,8 @@ def pose_into(im, w, h, bottom_y):
 def load_sprite(name, height=None, crop=True):
     path = os.path.join(ASSETS, name + ".png")
     im = Image.open(path).convert("RGBA")
+    if CFG.get("outline_on"):
+        im = _render.add_outline(im)
     # 先按透明通道裁掉四周留白，否则自带大画布的素材缩放后会变得很小
     if crop:
         box = im.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
@@ -815,8 +627,19 @@ class Pet:
         self.hearts = []              # 飘起来的小爱心
         self.next_heart = 0.0
         self.startle = None           # {"t0":…}
-        self.ambient = None           # {"kind":…,"t0":…,"dur":…}
-        self.next_ambient = now_t() + random.uniform(14, 26)
+        self.ambient = None           # {"kind","t0","dur","alpha","progress","lean"}
+        self.next_ambient = now_t() + _ambient.next_gap()
+        self._last_ambient_kind = None
+        # --- v3.1 全屏四档策略运行时状态 ---
+        self._fs_mode = _fullscreen.normalize_mode(self.cfg.get("fullscreen_mode"))
+        self._fs_votes = _fullscreen.VoteBox(enter_votes=2, exit_votes=1)
+        self._peeker_active = False
+        self._peeker_hover = False
+        self._peeker_expanded_until = 0.0
+        self._peeker_expanded = False
+        self._saved_pos = None
+        self._hidden_by_fullscreen = False
+        self._next_fs_check = 0.0
         self.belly = None             # 彩蛋：翻肚皮 {"t0":…}
         self.bubble = None            # 头顶气泡 {"text":…, "until":…, "kind":…}
         self.tomato = None            # 番茄钟 {"end":…, "total":…}
@@ -876,21 +699,15 @@ class Pet:
         path = os.path.join(SOUNDS, name + ".wav")
         if not os.path.exists(path):
             return
-        try:
-            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
-        except Exception:
-            pass
+        _sound.play_wav(path)
 
     # ------------------------------------------------------------ 输入轮询
     def poll_input(self):
         now = now_t()
-        # 键盘
-        pressed = set()
-        for vk in list(VK_CHAR.keys()):
-            if user32.GetAsyncKeyState(vk) & 0x8000:
-                pressed.add(vk)
-        new_keys = pressed - self.keys_down
-        self.keys_down = pressed
+        # 键盘：独立采样线程以 120Hz 保留"按下边沿"，短按键不会在两次渲染之间丢失
+        sampler = _input_poll.get_sampler(list(VK_CHAR.keys()))
+        new_keys = sampler.drain_new_keys()
+        self.keys_down = sampler.pressed_keys()
         for vk in new_keys:
             ch = VK_CHAR.get(vk)
             if not ch:
@@ -906,10 +723,8 @@ class Pet:
                 self.keycaps = self.keycaps[-14:]
             self.play("key")
 
-        # 鼠标
-        pt = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
-        self.cursor = (pt.x, pt.y)
+        # 鼠标：同样取自采样快照，不额外再打一次 Win32 调用
+        self.cursor = sampler.cursor()
         if not hasattr(self, "_last_cursor"):
             self._last_cursor = self.cursor
         if self.cursor != self._last_cursor:
@@ -927,7 +742,7 @@ class Pet:
         # 多屏：光标跑到别的屏上，狗也跟着搬过去（只在"贴右下角"的模式下）
         if now >= getattr(self, "next_monitor_check", 0.0):
             self.next_monitor_check = now + 1.5
-            if self.cfg.get("pos", [0, 0]) == [0, 0] and not self.dragging \
+            if self.cfg.get("pos", [0, 0]) == [0, 0] and not getattr(self, "dragging", False) \
                     and not (self.fetch or self.stroll or self.push):
                 ax, ay = self._auto_pos()
                 if abs(ax - self.win_x) > 4 or abs(ay - self.win_y) > 4:
@@ -1068,15 +883,30 @@ class Pet:
         self._cursor_t = now
         self.startle = None
 
-        # ---------------- 打滚 / 时段小动作 ----------------
+        # ---------------- 打滚 / 待机小动作 ----------------
         if self.belly and now - self.belly["t0"] > 3.45:
             self.belly = None
-        if self.ambient and now - self.ambient["t0"] > self.ambient["dur"] + 0.25:
-            self.ambient = None
-        if (self.ambient is None and self.petting is None and not self.sleeping
-                and self.fetch is None and self.stroll is None and self.push is None
-                and self.belly is None and self.startle is None
-                and now >= self.next_ambient):
+        # v3.1：表情按 enter/hold/exit/ended 四段走，alpha 由纯函数算好；
+        # 渲染与清理读同一份状态，不会再出现"画面已回坐姿、状态还没清"的错位。
+        if self.ambient:
+            ph, alpha, prog = _ambient.phase(
+                self.ambient["t0"], self.ambient["dur"], now,
+                self.ambient.get("fade_in", _ambient.FADE_IN),
+                self.ambient.get("fade_out", _ambient.FADE_OUT))
+            self.ambient["alpha"] = alpha
+            self.ambient["progress"] = prog
+            if ph == "ended":
+                self.ambient = None
+                self.next_ambient = now + _ambient.next_gap()
+        busy = bool(self.petting or self.fetch or self.stroll or self.push
+                    or self.belly or self.startle or self.ambient
+                    or self._peeker_active)
+        # 必须等当前动作 ended 之后才允许起下一个：否则 next_ambient 已过期的
+        # 那几秒里每帧都会 _pick_ambient()，把 t0 重置成 now，alpha 永远停在 0。
+        if (self.ambient is None
+                and _ambient.should_start(now, self.next_ambient,
+                                          self.cfg.get("ambient_enabled", True),
+                                          busy, self.sleeping)):
             self._pick_ambient(now)
 
         # ---------------- 活跃缓冲：摸过之后短时间内不趴下 ----------------
@@ -1140,7 +970,11 @@ class Pet:
                 self.clock_hour = h
                 self.clock_until = now + 6.0
                 if self.ambient is None:
-                    self.ambient = {"kind": "clock", "t0": now, "dur": 6.0, "lean": 0.0}
+                    # clock 不是表情，不参与淡入淡出；补齐字段免得 update()
+                    # 把默认的 1.5/2.0 秒套到这个 6 秒占位上。
+                    self.ambient = {"kind": "clock", "t0": now, "dur": 6.0,
+                                    "lean": 0.0, "alpha": 1.0, "progress": 0.0,
+                                    "fade_in": 0.0, "fade_out": 0.0}
         if getattr(self, "clock_until", 0.0) and now > self.clock_until:
             self.clock_until = 0.0
 
@@ -1272,19 +1106,37 @@ class Pet:
             look = 2 if self.ball_pos["x"] > m["dx"] else -2
         turned = False
         if dress:
-            if barking or self._pant_blip(t):
-                body = self._dressed(dress, "open")   # 每套都有真张嘴帧（项圈也是）
-                foot = self.outfit_foot[dress]["open"]
+            # 原版是 barking or _pant_blip(t) 的二元换帧：每 6.4 秒 idle -> open
+            # -> idle 两次硬切，且只有穿装扮时才走这条，是「突然笑一下」的主因。
+            # v3.1.2 曾改成把 open 按 alpha 叠到 idle 上，但两张张嘴/闭嘴帧叠加
+            # 会同时看见两个半透明嘴 —— 用户说的"重影"也包括这里。
+            # v3.1.3：**整帧直显**，只用连续曲线驱动这一张帧的轻微缩放/下沉。
+            _lk = self.outfit_look.get(dress) or {}
+            _side = "l" if look <= -2 else ("r" if look >= 2 else None)
+            if _side and _lk.get(_side) is not None and not barking:
+                body = _lk[_side]                     # 真转头帧：头偏过去、眼珠朝侧
+                foot = self.outfit_foot[dress]["look_" + _side]
+                turned = True
             else:
-                _lk = self.outfit_look.get(dress) or {}
-                _side = "l" if look <= -2 else ("r" if look >= 2 else None)
-                if _side and _lk.get(_side) is not None:
-                    body = _lk[_side]                 # 真转头帧：头偏过去、眼珠朝侧
-                    foot = self.outfit_foot[dress]["look_" + _side]
-                    turned = True
-                else:
-                    body = self._dressed(dress, "idle")
-                    foot = self.outfit_foot[dress]["idle"]
+                body = self._dressed(dress, "idle")
+                foot = self.outfit_foot[dress]["idle"]
+            pa = _ambient.pant_alpha(t) if not barking else 0.0
+            if barking:
+                # 叫一声是明确的用户动作，张嘴配气泡和音效，保持整帧
+                body = self._dressed(dress, "open")
+                foot = self.outfit_foot[dress]["open"]
+                turned = False
+            elif pa > 0.001:
+                opened = self._dressed(dress, "open")
+                if opened is not None:
+                    scale, _sink = _ambient.morph(pa)
+                    oh = opened.height
+                    w2, h2 = (max(1, round(opened.width * scale)),
+                              max(1, round(oh * scale)))
+                    body = (opened.resize((w2, h2), Image.BILINEAR)
+                            if (w2, h2) != (opened.width, oh) else opened)
+                    foot = self.outfit_foot[dress]["open"] * (h2 / max(1, oh))
+                    turned = False                    # 换帧了，按普通帧做旋转/平移
         else:
             if barking:
                 body = self.sprites["bark"]
@@ -1439,69 +1291,21 @@ class Pet:
             rot, ox, oy = self._rot_bottom(body, -1.0 * k)
             return rot, m["dx"] - rot.width / 2 + ox, self.ground - foot + oy + 1.5 * (1 - k)
 
-        if idle_now and self.ambient:                 # 时段小动作：打哈欠/困/舔嘴/蹭/盯着
-            at = now - self.ambient["t0"]
-            kind_a = self.ambient["kind"]
-            dress = self._outfit_kind()
-            if kind_a == "yawn":
-                if at < 0.95:
-                    if dress:
-                        body = self._dressed(dress, "open")
-                        foot = self.outfit_foot[dress]["open"]
-                    else:
-                        body, foot = self.faces["yawn"], self.face_foot["yawn"]
-                    k = min(1.0, at / 0.22)
-                    return (body, m["dx"] - body.width / 2,
-                            self.ground - foot + 1.5 * (1 - k))
-                if at < 1.45:                         # 伸个懒腰：拉长一点再落回来
-                    p = (at - 0.95) / 0.50
-                    if dress:
-                        body = self._dressed(dress, "idle")
-                        foot = self.outfit_foot[dress]["idle"]
-                    else:
-                        body, foot = self.sprites["idle"], alpha_bottom(self.sprites["idle"])
-                    k = math.sin(p * math.pi)
-                    h2 = round(body.height * (1 + 0.06 * k))
-                    w2 = round(body.width * (0.98 - 0.02 * k))
-                    sq = body.resize((w2, h2), Image.BILINEAR)
-                    return sq, m["dx"] - w2 / 2, self.ground - foot * (h2 / body.height)
-            elif kind_a == "sleepy":
-                if dress:
-                    body = self._dressed(dress, "sleepy")
-                    foot = self.outfit_foot[dress]["sleepy"]
-                else:
-                    body, foot = self.faces["sleepy"], self.face_foot["sleepy"]
-                by = self.ground - foot + math.sin(at * 2.0) * 1.2
-                return body, m["dx"] - body.width / 2, by
-            elif kind_a == "lick":
-                if dress:                             # 穿着衣服时没有舌头帧，改成低头嗅一下
-                    body = self._dressed(dress, "idle")
-                    foot = self.outfit_foot[dress]["idle"]
-                    by = self.ground - foot + abs(math.sin(at * 2.6)) * 2.0
-                    return body, m["dx"] - body.width / 2, by
-                body = self.faces["lick"]
-                by = self.ground - self.face_foot["lick"] - abs(math.sin(at * 3.4)) * 1.5
-                return body, m["dx"] - body.width / 2, by
-            elif kind_a == "nuzzle":                  # 心情好：往你那边蹭
-                if dress:
-                    body = self._dressed(dress, "pet")
-                    foot = self.outfit_foot[dress]["pet"]
-                else:
-                    body, foot = self.faces["pet_1"], self.face_foot["pet_1"]
-                by = self.ground - foot + math.sin(at * 4.0) * 1.0
-                return body, m["dx"] - body.width / 2 + self.ambient.get("lean", 0.0), by
-            elif kind_a == "stare":                   # 饿了：盯着你，偶尔舔嘴
-                if dress:
-                    body = self._dressed(dress, "idle")
-                    foot = self.outfit_foot[dress]["idle"]
-                    shift = -3.0 if self.look < 0 else (3.0 if self.look > 0 else 0.0)
-                    return body, m["dx"] - body.width / 2 + shift, self.ground - foot
-                if 1.2 < at < 1.8:
-                    body = self.faces["lick"]
-                    return body, m["dx"] - body.width / 2, self.ground - self.face_foot["lick"]
-                body = self.faces["head_l"] if self.look <= 0 else self.faces["head_r"]
-                key = "head_l" if self.look <= 0 else "head_r"
-                return body, m["dx"] - body.width / 2, self.ground - self.face_foot[key]
+        if (idle_now and self.ambient
+                and self.ambient.get("kind") != "clock"
+                and self.ambient.get("alpha", 0.0) > 0.001):
+            # 整点看表（kind="clock"）不是表情：身体本来就该保持坐姿，怀表由
+            # _draw_clock() 独立画在 canvas 上。若让它进这个分支，会被末尾的
+            # stare 兜底误渲染成歪头凝视帧 —— 这是 v3.1 引入的回归，这里修掉。
+            #
+            # v3.1.3：**单帧直显，不做任何两帧混合**。之前把表情帧与坐姿帧
+            # 按 alpha 叠在一起（alpha_composite / Image.blend 都试过），两张
+            # 图的姿态、尺寸、脚底位置都不同，中间态必然同时看见两只半透明
+            # 狗 —— 用户说的"重影"就是它，换合成公式消不掉。现在返回的永远
+            # 是**一张**素材帧，alpha 只在 _finish_expr() 里驱动这张帧自身的
+            # 轻微缩放/下沉，画布上不可能出现第二只狗。
+            return self._ambient_expr(now, m, self.ambient)
+
         if m.get("fig"):
             name = m["fig"]
             face = m.get("face", 1)
@@ -1554,6 +1358,91 @@ class Pet:
                         DOG_BOTTOM - self._act_foot("hold", alpha_bottom(dh))
                         - m["jump"] - self.ball_pos.get("bob", 0.0))
         return self._sit_body(now, m)
+
+    def _ambient_expr(self, now, m, a):
+        """选一张待机表情帧，交给 _finish_expr 做单帧内的形变与对齐。
+
+        每个分支只给出 (帧, 脚底, 额外水平位移, 额外垂直位移, 形变幅度)，
+        不再自己算最终坐标 —— 这样所有 kind 都走同一套变换，切换瞬间不会
+        因为定位基准不同而跳位。全程只有一张帧，没有第二张图叠上来。
+        """
+        kind = a["kind"]
+        at = now - a["t0"]
+        prog = a.get("progress", 0.0)
+        dress = self._outfit_kind()
+        if kind == "yawn":
+            if dress:
+                body, foot = self._dressed(dress, "open"), self.outfit_foot[dress]["open"]
+            else:
+                body, foot = self.faces["yawn"], self.face_foot["yawn"]
+            # 原版在 0.95s 从哈欠帧硬切到伸懒腰；改成整段一次连续拉伸
+            return self._finish_expr(body, foot, now, m, a, stretch_amt=0.06)
+        if kind == "sleepy":
+            if dress:
+                body, foot = self._dressed(dress, "sleepy"), self.outfit_foot[dress]["sleepy"]
+            else:
+                body, foot = self.faces["sleepy"], self.face_foot["sleepy"]
+            return self._finish_expr(body, foot, now, m, a,
+                                     extra_dy=math.sin(at * 2.0) * 1.2)
+        if kind == "lick":
+            if dress:                             # 穿着衣服时没有舌头帧，改成低头嗅一下
+                body, foot = self._dressed(dress, "idle"), self.outfit_foot[dress]["idle"]
+                return self._finish_expr(body, foot, now, m, a,
+                                         extra_dy=abs(math.sin(at * 2.6)) * 2.0)
+            return self._finish_expr(self.faces["lick"], self.face_foot["lick"],
+                                     now, m, a,
+                                     extra_dy=-abs(math.sin(at * 3.4)) * 1.5)
+        if kind == "nuzzle":
+            if dress:
+                body, foot = self._dressed(dress, "pet"), self.outfit_foot[dress]["pet"]
+            else:
+                body, foot = self.faces["pet_1"], self.face_foot["pet_1"]
+            return self._finish_expr(body, foot, now, m, a,
+                                     extra_dx=a.get("lean", 0.0),
+                                     extra_dy=math.sin(at * 4.0) * 1.0)
+        # stare：原版在 1.2~1.8s 插一张舔嘴帧，是第二次硬切；改成稳定凝视
+        if dress:
+            body, foot = self._dressed(dress, "idle"), self.outfit_foot[dress]["idle"]
+            # _finish_expr() 内部已按 look 加了 ±2.6/±5.0 的平移；这里再传
+            # extra_dx 就会变成双倍位移（v3.1.3 统一收口时叠上去的）。
+            return self._finish_expr(body, foot, now, m, a)
+        key = "head_l" if self.look <= 0 else "head_r"
+        return self._finish_expr(self.faces[key], self.face_foot[key],
+                                 now, m, a,
+                                 extra_dy=math.sin(prog * math.pi) * 1.2)
+
+    def _finish_expr(self, body, foot, now, m, a,
+                     extra_dx=0.0, extra_dy=0.0, stretch_amt=0.02):
+        """单帧收口：只变换这一张图，绝不引入第二张帧。
+
+        ① stretch(progress)：整段一次连续形变，首尾严格回到 1.0；
+        ② morph(alpha)：进出时略微缩小+下沉，稳定段回到原尺寸（取代 cross-fade）；
+        ③ 套用与 _sit_body 完全相同的视线旋转 / 平移 / 呼吸，切换瞬间不跳位。
+        """
+        t = now - self.start_time
+        prog = max(0.0, min(1.0, float(a.get("progress", 0.0))))
+        alpha = max(0.0, min(1.0, float(a.get("alpha", 1.0))))
+
+        # ①② 合并：stretch(动作形变) × morph(进出缓动) 只做**一次** BILINEAR。
+        # 原来分两次 resize，既累积模糊，foot 又被连续缩放两次相乘产生定位误差。
+        # 始终只变换这一张帧，不叠第二只狗。
+        sw, sh = _ambient.stretch(prog, amount=stretch_amt)
+        scale, sink = _ambient.morph(alpha)
+        wf, hf = sw * scale, sh * scale
+        oh = body.height
+        w2, h2 = max(1, round(body.width * wf)), max(1, round(oh * hf))
+        if (w2, h2) != (body.width, oh):
+            body = body.resize((w2, h2), Image.BILINEAR)
+            foot = foot * (h2 / max(1, oh))
+
+        # ③ 与坐姿出口对齐
+        look = self.look
+        deg = (-1.9, -1.0, 0.0, 1.0, 1.9)[look + 2]
+        shift = (-5.0, -2.6, 0.0, 2.6, 5.0)[look + 2]
+        rot, ox, oy = self._rot_bottom(body, deg)
+        by = (self.ground - foot + oy + math.sin(t * 2.2) * 1.0
+              + extra_dy + sink)
+        return rot, m["dx"] - rot.width / 2 + ox + shift + extra_dx, by
 
     def _paw_press(self, px, py, now):
         """打字：按左右分区，让对应那只爪子按到键上。"""
@@ -1718,10 +1607,8 @@ class Pet:
         """装扮版跑动 4 帧循环（含翻面），没穿返回 None。"""
         return self._act_seq("run", face)
 
-    def _pant_blip(self, t):
-        """静止时每隔 6 秒左右张嘴喘一下，坐姿也有呼吸感。"""
-        c = (t + 1.3) % 6.4
-        return 5.62 <= c <= 6.02
+    # 喘气张嘴已移到 bichon.ambient.pant_alpha()：连续 alpha 而不是 0/1 换帧，
+    # 由 _sit_body() 把 open 帧淡入到当前坐姿上，四套装扮共用同一条曲线。
 
     # ------------------------------------------------------------ 头顶的小牌子 / 气泡
     PAD = 6                                   # 底图外留的边，放过投影
@@ -2043,76 +1930,20 @@ class Pet:
 
     @staticmethod
     def _todo_strip(s):
-        """把 `- [ ] 内容` / `- [x] 内容` / `* 内容` 这些前缀剥掉，返回 (内容, 是否已完成)。"""
-        done = False
-        for pre in ("- [ ]", "- [x]", "- [X]", "* [ ]", "* [x]", "+ [ ]", "[ ]", "[x]", "[X]"):
-            if s.lower().startswith(pre.lower()):
-                done = "x" in pre.lower()
-                return s[len(pre):].strip(), done
-        for pre in ("-", "*", "+"):
-            if s.startswith(pre + " "):
-                return s[len(pre):].strip(), False
-        return s, False
+        """委托 bichon.todo，行为与旧版一致。"""
+        return _todo.strip_prefix(s)
 
     def _load_todo(self):
-        path = self._todo_path()
-        items = []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    s = line.strip()
-                    if not s or s.startswith("#"):
-                        continue
-                    text, done = self._todo_strip(s)
-                    if s.startswith(("- [x]", "- [X]", "* [x]", "[x]", "[X]")):
-                        done = True
-                    if text and not done:          # 打完勾的不再冒头
-                        items.append(text)
-        except Exception:
-            items = []
-        self.todo_items = items
+        self.todo_items = _todo.parse(self._todo_path())
         self.todo_loaded_at = now_t()
-        return items
+        return self.todo_items
 
     def _done_todo(self, text):
-        """把这一条在 todo.txt 里划成 `- [x]`，并挪到文件末尾的"已完成"区。"""
+        """把这一条划成 `- [x]` 并挪到文件末尾；原子写，失败可见。"""
         if not text:
             return False
-        path = self._todo_path()
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except Exception:
-            return False
-        keep, hit = [], False
-        for line in lines:
-            s = line.strip()
-            if not s or s.startswith("#"):
-                keep.append(line)              # 空行和注释原样留着
-                continue
-            body, is_done = self._todo_strip(s)
-            if is_done:
-                keep.append(line)
-                continue
-            if not hit and body == text:
-                hit = True
-                keep.append("- [x] " + body)
-                continue
-            keep.append(line)
-        if not hit:
-            return False
-        active = [ln for ln in keep if not ln.strip().startswith("- [x] ")]
-        done = [ln for ln in keep if ln.strip().startswith("- [x] ")]
-        while active and not active[-1].strip():
-            active.pop()
-        out = active + ([""] + done if done else [])
-        try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write("\n".join(out).rstrip() + "\n")
-            os.replace(tmp, path)
-        except Exception:
-            log("写 todo 失败\n" + traceback.format_exc())
+        if not _todo.mark_done(self._todo_path(), text):
+            _logutil.log(f"勾选待办失败：{text}", level="WARN", key="todo.done")
             return False
         self.cfg["todo_index"] = 0
         self._load_todo()
@@ -2137,37 +1968,24 @@ class Pet:
         self.do_bark(320)
 
     def _add_todo_interactive(self):
-        """右键"记一条待办"：弹个小输入框，追加到 todo.txt 末尾，立刻冒气泡。"""
+        """右键"记一条待办"：tkinter 是可选增强，任何失败都降级成记事本编辑。"""
         path = self._todo_path()
-        try:
-            if not os.path.exists(path):
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("# 一行一条，`- [ ] 内容` 或直接写内容；办完会自己划成 `- [x]`\n")
-        except Exception:
-            pass
-        text = ""
-        try:
-            import tkinter as tk
-            from tkinter import simpledialog
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes("-topmost", True)
-            try:
-                text = simpledialog.askstring("记一条待办", "要办的事：", parent=root)
-            finally:
-                root.destroy()
-        except Exception:
-            log("待办输入框失败\n" + traceback.format_exc())
-            self.bubble = {"text": "打不开输入框，用记事本写吧", "until": now_t() + 3.0, "kind": "info"}
+        if not _todo.ensure_file(path):
+            self.bubble = {"text": "建不了 todo.txt", "until": now_t() + 3.0, "kind": "info"}
             return
-        text = (text or "").strip()
-        if not text:
+        text, reason = _todo_input.ask_text()
+        if text is None:
+            if reason in ("unavailable", "error", "timeout"):
+                _logutil.log(f"待办输入框不可用（{reason}），降级为记事本编辑",
+                             level="WARN", key="todo.input")
+                try:
+                    os.startfile(path)
+                except Exception as exc:
+                    _logutil.log_exception("打开待办清单失败", exc, key="todo.open")
+                self.bubble = {"text": "在记事本里加一行，保存后点「重读一遍待办」",
+                               "until": now_t() + 6.0, "kind": "info"}
             return
-        try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write("- [ ] " + text + "\n")
-        except Exception:
-            log("写 todo 失败\n" + traceback.format_exc())
+        if not _todo.append_todo(path, text):
             self.bubble = {"text": "写 todo.txt 失败", "until": now_t() + 3.0, "kind": "info"}
             return
         self.cfg["todo_on"] = True
@@ -2198,47 +2016,38 @@ class Pet:
                     threading.Timer(1.6, lambda: self.do_belly()).start()
 
     def _pick_ambient(self, now):
-        part = self._daypart()
-        pool = []
-        if part == "morning":
-            pool += ["yawn", "yawn", "lick"]
-        elif part == "night":
-            pool += ["sleepy", "sleepy", "yawn"]
-        elif part == "noon":
-            pool += ["sleepy", "lick"]
-        else:
-            pool += ["lick", "lick"]
-        if self.hunger > 0.62:
-            pool += ["stare", "stare", "lick"]
-        if self.mood > 0.72 and self.energy > 0.4:
-            pool += ["nuzzle"]
-        if self.energy < 0.35:
-            pool += ["sleepy", "sleepy"]
-        kind = random.choice(pool) if pool else "lick"
-        dur = {"yawn": 1.5, "sleepy": 2.6, "lick": 1.0, "nuzzle": 1.8, "stare": 3.2}[kind]
+        """候选池 / 停留时长 / 防连续重复都在 bichon.ambient 里，可单测。"""
+        pool = _ambient.build_pool(self._daypart(), self.hunger, self.mood, self.energy)
+        kind = _ambient.pick_kind(pool, self._last_ambient_kind)
+        dur = _ambient.duration(kind)
         lean = 0.0
         if kind == "nuzzle":                      # 朝你那边挪一点点
             cx = (self.cursor[0] - self.win_x) / self.scale if self.scale else DOG_CENTER
-            lean = max(-16.0, min(16.0, (cx - DOG_CENTER) * 0.06))
-        self.ambient = {"kind": kind, "t0": now, "dur": dur, "lean": lean}
-        self.next_ambient = now + dur + random.uniform(16, 34)
+            # 位移本身就是一次「动一下又回来」，容易加重来回感；从 ±16px 收到 ±6px
+            lean = max(-6.0, min(6.0, (cx - DOG_CENTER) * 0.025))
+        self._last_ambient_kind = kind
+        self.ambient = {"kind": kind, "t0": now, "dur": dur, "lean": lean,
+                        "alpha": 0.0, "progress": 0.0,
+                        "fade_in": _ambient.FADE_IN, "fade_out": _ambient.FADE_OUT}
+        # 双保险：万一 ambient 被外部事件（整点看表、开关、挂件）中途清掉，
+        # next_ambient 也不能停在过期的旧值上，否则下一次 update 会立刻又起一个。
+        self.next_ambient = now + dur + _ambient.next_gap()
 
     def _check_power(self, now):
         if now < self.next_power_check:
             return
         self.next_power_check = now + 30
-        try:
-            st = SYSTEM_POWER_STATUS()
-            if not user32.GetSystemPowerStatus(ctypes.byref(st)):
-                return
-            if st.BatteryFlag & 128 or st.BatteryLifePercent > 100:
-                self.battery_low = None           # 没有电池 / 读不到
-                return
-            if st.BatteryLifePercent <= 20 and not (st.ACLineStatus == 1):
-                self.battery_low = {"pct": int(st.BatteryLifePercent)}
-            else:
-                self.battery_low = None
-        except Exception:
+        status = _win32.get_power_status()
+        if status is None:
+            self.battery_low = None
+            return
+        ac, flag, pct = status
+        if flag & 128 or pct > 100:
+            self.battery_low = None           # 没有电池 / 读不到
+            return
+        if pct <= 20 and ac != 1:
+            self.battery_low = {"pct": pct}
+        else:
             self.battery_low = None
 
     def do_belly(self):
@@ -2275,14 +2084,9 @@ class Pet:
         save_config(self.cfg)
 
     def _pomo_label(self):
-        """菜单第一项：在跑就报剩余时间，刚完成就报完成，否则报上次选的分钟数。"""
-        now = now_t()
-        if self.tomato:
-            left = max(0, int(math.ceil(self.tomato["end"] - now)))
-            return f"番茄钟：关（还剩 {left // 60:02d}:{left % 60:02d}）"
-        if now < self.tomato_done_until:
-            return "番茄钟：关（刚完成）"
-        return f"番茄钟：开 {int(self.cfg.get('pomodoro_minutes', 25) or 25)} 分钟"
+        """委托 bichon.pomodoro；文案与旧版逐字一致，时间计算可单测。"""
+        return _pomodoro.label(int(self.cfg.get("pomodoro_minutes", 25) or 25),
+                               self.tomato, self.tomato_done_until, now_t())
 
     def toggle_pomodoro(self):
         """开关：在跑（或刚完成还没收牌）就关，否则按上次选的分钟数开。"""
@@ -2662,29 +2466,20 @@ class Pet:
 
     # ------------------------------------------------------------ 绘制到窗口
     def blit(self, img):
-        arr = np.asarray(img, dtype=np.uint8)
-        h, w = arr.shape[:2]
-        a = arr[:, :, 3:4].astype(np.uint16)
-        rgb = arr[:, :, :3].astype(np.uint16)
-        premul = (rgb * a) // 255
-        buf = np.empty((h, w, 4), dtype=np.uint8)
-        buf[:, :, 0] = premul[:, :, 2]
-        buf[:, :, 1] = premul[:, :, 1]
-        buf[:, :, 2] = premul[:, :, 0]
-        buf[:, :, 3] = arr[:, :, 3]
-        ctypes.memmove(self.dib_bits, buf.tobytes(), h * w * 4)
+        buf, w, h = _render.premultiply_rgba(img)
+        ctypes.memmove(self.dib_bits, buf, w * h * 4)
         size = wintypes.SIZE(w, h)
         src = wintypes.POINT(0, 0)
         blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
         ok = user32.UpdateLayeredWindow(self.hwnd, 0, ctypes.byref(self.win_pos_pt),
                                         ctypes.byref(size), self.mem_dc, ctypes.byref(src),
                                         0, ctypes.byref(blend), ULW_ALPHA)
-        if not ok and not getattr(self, "_ulw_warned", False):
-            log(f"UpdateLayeredWindow 失败: {ctypes.get_last_error()}")
-            self._ulw_warned = True
+        if not ok:
+            _logutil.log_exception("UpdateLayeredWindow 失败",
+                                   f"GetLastError={_last_error()}",
+                                   key="render.ulw")
         # 命中测试用的 alpha
-        step = 4
-        self.alpha_small = arr[::step, ::step, 3]
+        self.alpha_small = _render.hit_test_alpha(img)
 
     # ------------------------------------------------------------ 交互动作
     def do_bark(self, ms=600):
@@ -2780,8 +2575,7 @@ class Pet:
 
         _, hwnd, rect = min(targets, key=lambda x: x[0])
         # 往"远离狗"的方向推：窗口在狗左边就往左推，在上边就往上推
-        sw = user32.GetSystemMetrics(0)
-        sh = user32.GetSystemMetrics(1)
+        sw, sh = _dpi.screen_size(_dpi.monitor_dpi())
         cx = (rect.left + rect.right) / 2
         cy = (rect.top + rect.bottom) / 2
         dog_cx = self.win_x + self.w / 2
@@ -2841,7 +2635,8 @@ class Pet:
             time.sleep(0.016)
 
 
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_CALLBACK_FACTORY = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+WNDENUMPROC = _CALLBACK_FACTORY(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
 # ---------------------------------------------------------------- 窗口
@@ -2852,6 +2647,13 @@ class PetWindow(Pet):
         self.win_pos_pt = wintypes.POINT(self.win_x, self.win_y)
         self._create_window()
         self._create_dib()
+        # BUG 6：_create_window() 用的是 _zorder()，desktop 档它只返回
+        # HWND_NOTOPMOST（普通层**顶部**）；而 _sync_fullscreen() 对
+        # ALWAYS/DESKTOP 两档直接 return，启动时不会走 _set_mode()，
+        # 于是 _apply_zorder() 里 NOTOPMOST + BOTTOM 的完整两步永远不执行。
+        # 结果：选了「沉到桌面层」后重启，狗浮在普通窗口上方，要手动切一次
+        # 档位才生效。这里补一次启动时的层级落位。
+        self._apply_zorder()
         self.dragging = False
         self._drag_off = (0, 0)
         self._drag_from = None
@@ -2875,7 +2677,8 @@ class PetWindow(Pet):
                 elif bar.uEdge == 2 and bar.rc.left > r.left:  # 右侧任务栏
                     r.right = min(r.right, bar.rc.left)
             return r.left, r.top, r.right, r.bottom
-        return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        sw, sh = _dpi.screen_size(_dpi.monitor_dpi())
+        return 0, 0, sw or user32.GetSystemMetrics(0), sh or user32.GetSystemMetrics(1)
 
     def _desktop_edges(self):
         """可用的右下边界（当前这块屏）。"""
@@ -2883,31 +2686,40 @@ class PetWindow(Pet):
         return r, b
 
     def _auto_pos(self):
-        """右下角的落点：跟着光标那块屏，让开任务栏，留 8px 边距。"""
+        """右下角落点：跟着光标那块屏，让开任务栏；8px 是逻辑边距，按 DPI 放大。"""
         l, t, rx, ry = self._desktop_rect()
-        return int(rx - self.w - 8), int(ry - self.h - 8)
+        margin = _dpi.scale_margin(8, _dpi.monitor_dpi())
+        return int(rx - self.w - margin), int(ry - self.h - margin)
 
     def _initial_pos(self):
         """pos 为 [0, 0] 时自动贴到桌面右下角（让开任务栏）。"""
         rx, ry = self._desktop_edges()
+        margin = _dpi.scale_margin(8, _dpi.monitor_dpi())
         x, y = self.cfg.get("pos", [0, 0])
         if not x and not y:                       # 默认：右下角
             return self._auto_pos()
         if not y or y <= 0:
-            y = ry - self.h - 8
+            y = ry - self.h - margin
         if x <= 0:
-            x = rx - self.w - 8
+            x = rx - self.w - margin
         x = min(max(0, x), rx - self.w)
         y = min(max(0, y), ry - 40)
         return int(x), int(y)
 
     def _save_pos(self):
-        """还停在右下角的自动位就继续记 [0, 0]，免得改分辨率后跑偏。"""
+        """还停在右下角的自动位就继续记 [0, 0]，免得改分辨率后跑偏。
+        折叠挂件状态下窗口被临时挪到侧边，必须按**原位置**保存。"""
+        if getattr(self, "_peeker_active", False):
+            if not self._saved_pos:
+                return
+            x, y = self._saved_pos
+        else:
+            x, y = self.win_x, self.win_y
         ax, ay = self._auto_pos()
-        if abs(self.win_x - ax) <= 2 and abs(self.win_y - ay) <= 2:
+        if abs(x - ax) <= 2 and abs(y - ay) <= 2:
             self.cfg["pos"] = [0, 0]
         else:
-            self.cfg["pos"] = [self.win_x, self.win_y]
+            self.cfg["pos"] = [int(x), int(y)]
 
     def _create_window(self):
         hinst = HINST
@@ -2921,17 +2733,17 @@ class PetWindow(Pet):
         wc.lpszClassName = cls_name
         wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))  # IDC_ARROW
         if not user32.RegisterClassExW(ctypes.byref(wc)):
-            err = ctypes.get_last_error()
+            err = _last_error()
             if err != 1410:  # 类已存在
-                raise ctypes.WinError(err)
+                raise _win_error(err)
         self.hwnd = user32.CreateWindowExW(
             WS_EX_TOPMOST_FLAGS, cls_name, "比熊桌宠", WS_POPUP,
             self.win_x, self.win_y, self.w, self.h,
             0, 0, hinst, None)
         if not self.hwnd:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _win_error(_last_error())
         user32.ShowWindow(self.hwnd, 5)  # SW_SHOW
-        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.win_x, self.win_y, self.w, self.h,
+        user32.SetWindowPos(self.hwnd, self._zorder(), self.win_x, self.win_y, self.w, self.h,
                             SWP_NOACTIVATE)
 
     def _create_dib(self):
@@ -2946,27 +2758,241 @@ class PetWindow(Pet):
         bits = ctypes.c_void_p()
         self.dib = gdi32.CreateDIBSection(self.mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS,
                                           ctypes.byref(bits), None, 0)
+        if not self.dib or not getattr(bits, "value", 1):
+            raise _win_error(_last_error())
         gdi32.SelectObject(self.mem_dc, self.dib)
         self.dib_bits = bits
 
     # ------------------------------------------------------------ 渲染循环
+    def _render_state(self, now):
+        """把帧率决策需要的状态抽成 dict，交给 bichon.render 的纯函数判断。
+        一律 getattr 兜底，任何初始化阶段都不会因缺属性抛异常。"""
+        g = getattr
+        return {
+            "dragging": g(self, "dragging", False),
+            "petting": g(self, "petting"),
+            "fetch": g(self, "fetch"), "stroll": g(self, "stroll"), "push": g(self, "push"),
+            "belly": g(self, "belly"), "ambient": g(self, "ambient"),
+            "tomato": g(self, "tomato"),
+            "bubble": g(self, "bubble"), "unlock_toast": g(self, "unlock_toast"),
+            "keycaps": g(self, "keycaps") or [], "hearts": g(self, "hearts") or [],
+            "kb_alpha": g(self, "kb_alpha", 1.0), "sleeping": g(self, "sleeping", False),
+            "clock_until": g(self, "clock_until", 0.0),
+        }
+
+    # ------------------------------------------------------------ 全屏四档策略
+    def _fs_config(self):
+        return (_fullscreen.normalize_mode(self.cfg.get("fullscreen_mode")),
+                _fullscreen.normalize_edge(self.cfg.get("peeker_edge")))
+
+    def _zorder(self):
+        """desktop 档沉到普通层底部；其余档保持置顶。"""
+        return (HWND_NOTOPMOST if self._fs_mode == _fullscreen.MODE_DESKTOP
+                else HWND_TOPMOST)
+
+    def _apply_zorder(self):
+        # 注意：不能带 SWP_NOZORDER，否则 hWndInsertAfter 会被忽略、层级切不动
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        try:
+            if self._fs_mode == _fullscreen.MODE_DESKTOP:
+                # HWND_NOTOPMOST 只把窗口从"置顶层"移回普通层**顶部**，
+                # 还得再压一次 HWND_BOTTOM 才是真正的"沉到桌面层"。
+                user32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+                user32.SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags)
+            else:
+                user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+        except Exception as exc:
+            _logutil.log_exception("调整窗口层级失败", exc, key="fullscreen.zorder")
+
+    def _set_hidden(self, hidden):
+        try:
+            user32.ShowWindow(self.hwnd, SW_HIDE if hidden else SW_SHOW)
+            self._hidden_by_fullscreen = bool(hidden)
+        except Exception as exc:
+            _logutil.log_exception("切换全屏收起失败", exc, key="fullscreen.show")
+            self._hidden_by_fullscreen = False
+
+    def _peeker_rect(self):
+        _, edge = self._fs_config()
+        s = self.scale or 1.0
+        r = _fullscreen.peeker_rect(BASE_W, BASE_H, edge)
+        return tuple(round(v * s) for v in r)
+
+    def _place_peeker(self):
+        """把整个分层窗口挪到侧边；画布其余部分全透明 + 鼠标穿透。"""
+        _, edge = self._fs_config()
+        l, t, r, b = self._desktop_rect()
+        x, y = _fullscreen.peeker_window_pos((l, t, r, b), self.w, self.h, edge)
+        self.move_to(x, y)
+
+    def _enter_peeker(self):
+        if self._peeker_active:
+            return
+        self._saved_pos = (self.win_x, self.win_y)
+        self._peeker_active = True
+        self._peeker_expanded_until = 0.0
+        self._peeker_expanded = False
+        self.ambient = None
+        self.next_ambient = now_t() + _ambient.next_gap()
+        self.bubble = None
+        self._place_peeker()
+
+    def _exit_peeker(self):
+        if not self._peeker_active:
+            return
+        self._peeker_active = False
+        self._peeker_hover = False
+        self._peeker_expanded_until = 0.0
+        self._peeker_expanded = False
+        if self._saved_pos:
+            self.move_to(*self._saved_pos)
+        self._saved_pos = None
+        # 挂件期间 busy 一直压着节奏，退出时 next_ambient 可能早已过期；
+        # 不推后就会在恢复的那一帧立刻蹦出一个表情。
+        self.next_ambient = now_t() + _ambient.next_gap()
+
+    def _peeker_minimized(self, now):
+        return bool(self._peeker_active
+                    and now >= getattr(self, "_peeker_expanded_until", 0.0))
+
+    def _update_peeker_hover(self):
+        """用键鼠采样线程的光标快照判 hover，完全不碰消息循环。"""
+        if not self._peeker_active:
+            self._peeker_hover = False
+            return
+        try:
+            cur = _input_poll.get_sampler(list(VK_CHAR.keys())).cursor()
+            self._peeker_hover = _fullscreen.hovering(
+                cur, (self.win_x, self.win_y), self._peeker_rect())
+        except Exception:
+            self._peeker_hover = False
+
+    def _compose_peeker(self):
+        """折叠挂件：画布仍是 480×470，只在角落画一只小比熊。
+        空白处 alpha=0，WM_NCHITTEST 自动让鼠标穿透到全屏应用。"""
+        canvas = Image.new("RGBA", (BASE_W, BASE_H), (0, 0, 0, 0))
+        x0, y0, x1, y1 = _fullscreen.peeker_rect(
+            BASE_W, BASE_H, self._fs_config()[1])
+        a = (_fullscreen.PEEKER_HOVER_ALPHA if self._peeker_hover
+             else _fullscreen.PEEKER_DIM_ALPHA)
+        d = ImageDraw.Draw(canvas)
+        d.rounded_rectangle([x0, y0, x1, y1], radius=14,
+                            fill=(246, 247, 249, a),
+                            outline=(204, 208, 214, a), width=2)
+        head = self.sprites["idle"]
+        k = 40.0 / max(1, head.height)
+        head = head.resize((max(1, round(head.width * k)), 40), Image.LANCZOS)
+        paste_rgba(canvas, fade(head, a / 255.0),
+                   (x0 + (x1 - x0 - head.width) // 2,
+                    y0 + (y1 - y0 - head.height) // 2))
+        if self.scale != 1.0:
+            canvas = canvas.resize((self.w, self.h), Image.BILINEAR)
+        return canvas
+
+    def _set_mode(self, mode):
+        """切换档位时把上一档可能留下的隐藏/折叠/z-order 一次性清干净。"""
+        old = self._fs_mode
+        self._fs_mode = mode
+        self._fs_votes.reset(False)
+        self._next_fs_check = 0.0
+        if getattr(self, "_hidden_by_fullscreen", False):
+            self._set_hidden(False)
+        if self._peeker_active:
+            self._exit_peeker()
+        self._apply_zorder()
+        if old != mode:
+            _logutil.log("全屏策略切换：" + old + " -> " + mode,
+                         level="INFO", key="fullscreen.mode")
+
+    def _sync_fullscreen(self, now):
+        """四档策略分发；检测异常一律当作"没有全屏"。"""
+        mode, _edge = self._fs_config()
+        if mode != self._fs_mode:
+            self._set_mode(mode)
+        if mode in (_fullscreen.MODE_ALWAYS, _fullscreen.MODE_DESKTOP):
+            return                              # 这两档不需要检测前台窗口
+        if now < getattr(self, "_next_fs_check", 0.0):
+            return
+        self._next_fs_check = now + 1.0
+        try:
+            observed = _fullscreen.foreground_is_fullscreen()
+        except Exception as exc:
+            _logutil.log_exception("全屏检测失败", exc, key="fullscreen.check")
+            observed = False
+        stable, changed = self._fs_votes.update(observed)
+        if not changed:
+            return
+        if stable:
+            if mode == _fullscreen.MODE_HIDDEN:
+                self._set_hidden(True)
+            else:
+                self._enter_peeker()
+        else:
+            if mode == _fullscreen.MODE_HIDDEN:
+                self._set_hidden(False)
+                self.bubble = {"text": "我回来啦", "until": now + 3.0, "kind": "info"}
+            else:
+                self._exit_peeker()
+
     def _loop(self):
+        """update 始终 30Hz（保持所有时间驱动逻辑的步长不变），
+        最贵的 compose + UpdateLayeredWindow 在空闲/睡着时降频。"""
+        last_blit = 0.0
+        consecutive_failures = 0
         while not self.exiting:
             t0 = now_t()
             try:
                 now = now_t()
                 self.poll_input()
                 self.update(now)
-                img = self.compose(now)
-                self.blit(img)
+                fps = _render.choose_fps(
+                    self._render_state(now), now,
+                    idle_fps=int(self.cfg.get("idle_fps", 20)),
+                    sleep_fps=int(self.cfg.get("sleep_fps", 8)))
+                self._sync_fullscreen(now)
+                self._update_peeker_hover()
+                minimized = self._peeker_minimized(now)
+                if self._peeker_expanded and minimized:
+                    # 展开计时到点：把窗口挪回侧边再画挂件
+                    self._place_peeker()
+                    self._peeker_expanded = False
+                if minimized:
+                    fps = min(fps, int(self.cfg.get("sleep_fps", 8)))
+                if _render.should_render(now, last_blit, fps):
+                    if self._hidden_by_fullscreen:
+                        # 完全隐藏档：窗口已 SW_HIDE，合成/上传全是白费。
+                        # 只推进 last_blit，恢复显示后的第一帧会立刻重画。
+                        last_blit = now
+                    elif minimized:
+                        # 挂件画布本身就是完整画面，**不再先跑一遍 compose()**。
+                        # _motion() 按绝对时间纯计算，展开时下一帧自然接上，
+                        # 不需要靠丢弃一次完整渲染来"推进状态机"。
+                        img = self._compose_peeker()
+                        self.blit(img)
+                        last_blit = now
+                    else:
+                        img = self.compose(now)
+                        self.blit(img)
+                        last_blit = now
+                consecutive_failures = 0
             except Exception:
-                log(traceback.format_exc())
+                consecutive_failures += 1
+                _logutil.log_exception("渲染帧异常",
+                                       traceback.format_exc(), key="render.frame")
+                if consecutive_failures == 10:
+                    self.bubble = {"text": "渲染出了点问题，详情见 pet.log",
+                                   "until": now_t() + 5.0, "kind": "info"}
             dt = now_t() - t0
             time.sleep(max(0.0, 1 / 30.0 - dt))
 
     # ------------------------------------------------------------ 消息处理
     def _on_message(self, hwnd, msg, wparam, lparam):
         try:
+            if msg == WM_APP_SHOW:
+                # 第二次启动：把已有实例置前并叫一声，而不是静默退出
+                user32.SetForegroundWindow(hwnd)
+                self.do_bark(500)
+                return 0
             if msg == WM_NCHITTEST:
                 x = ctypes.c_short(lparam & 0xFFFF).value
                 y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
@@ -3007,6 +3033,21 @@ class PetWindow(Pet):
                         by = (pt.y - self.win_y) / (self.scale or 1.0)
                         r = getattr(self, "_bubble_rect", None)
                         on_bubble = bool(r) and r[0] <= bx <= r[2] and r[1] <= by <= r[3]
+                        if self._peeker_active and self._peeker_minimized(now_t()):
+                            # 只有**收起状态**下点挂件才是"展开"请求。展开的 4 秒里
+                            # _peeker_active 仍为 True，若不加 minimized 判断，点狗身、
+                            # 拖动、点待办气泡都会掉进这个分支：交互全失效，拖完还会
+                            # 被 move_to(_saved_pos) 硬拉回去跳一下。
+                            # 必须把窗口从侧边挪回原位：否则 compose() 会把整只
+                            # 480px 宽的狗画在贴着屏幕边缘的位置，被裁掉一半。
+                            if self._saved_pos:
+                                self.move_to(*self._saved_pos)
+                            self._peeker_expanded = True
+                            self._peeker_expanded_until = now_t() + 4.0
+                            self.bubble = {"text": "摸完啦，我缩回去咯",
+                                           "until": now_t() + 3.0, "kind": "info"}
+                            self.do_bark(300)
+                            return 0
                         if on_bubble and self.bubble and self.bubble.get("kind") == "todo":
                             self._advance_todo()       # 点气泡：这条当办完了
                         elif on_bubble and self.bubble:
@@ -3025,66 +3066,50 @@ class PetWindow(Pet):
                 user32.PostQuitMessage(0)
                 return 0
         except Exception:
-            log(traceback.format_exc())
+            _logutil.log_exception("窗口消息处理异常",
+                                   traceback.format_exc(), key="wnd.proc")
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def move_to(self, x, y):
         self.win_x, self.win_y = int(x), int(y)
         self.win_pos_pt = wintypes.POINT(self.win_x, self.win_y)
-        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.win_x, self.win_y, 0, 0,
+        user32.SetWindowPos(self.hwnd, self._zorder(), self.win_x, self.win_y, 0, 0,
                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)
 
     # ------------------------------------------------------------ 右键菜单
     def _popup_menu(self):
+        """四组子菜单；命令 id 与旧版完全一致，_menu_action 不用改。"""
         hmenu = user32.CreatePopupMenu()
-        tom = self._pomo_label()
-        acc = {"auto": "自动（按节日）", "none": "不戴", "hat": "生日帽",
-               "scarf": "圣诞围巾", "vest": "春节小马甲", "collar": "金项圈"}.get(
-                   self.accessory or "auto", "自动（按节日）")
-        items = [
-            (1001, "叫一声"),
-            (1005, "摸摸头"),
-            (1002, "扔个球"),
-            (1004, "跑一圈"),
-            (1003, "推一下最近的窗口"),
-            (0, None),
-            (1060, tom),
-            (1061, "番茄钟 15 分钟"),
-            (1062, "番茄钟 25 分钟"),
-            (1063, "番茄钟 45 分钟"),
-            (1014, ("√ " if self.cfg.get("remind_on") else "  ") + "久坐/喝水提醒"),
-            (1015, ("√ " if self.cfg.get("todo_on") else "  ") + "头顶待办气泡"),
-            (1017, "打开待办清单（记事本）"),
-            (1018, "重读一遍待办"),
-            (1019, "记一条待办…（写进 todo.txt）"),
-            (1016, ("√ " if self.cfg.get("battery_on", True) else "  ") + "电量/整点小牌"),
-            (1070, f"装扮 · {acc}（再点换下一套）"),
-            (1071, f"小成就（摸头 {self.pet_count}·接球 {self.ball_count}·推窗 {self.push_count}）"),
-            (0, None),
-            (1010, ("√ " if self.cfg.get("show_keyboard") else "  ") + "显示键盘"),
-            (1011, ("√ " if self.cfg.get("sound_key") else "  ") + "键盘音效"),
-            (1012, ("√ " if self.cfg.get("sound_bark") else "  ") + "狗叫音效"),
-            (1013, ("√ " if self.cfg.get("autostart") else "  ") + "开机自启"),
-            (0, None),
-            (1020, "大小 100%"),
-            (1021, "大小 80%"),
-            (1022, "大小 70%"),
-            (1030, "贴回右下角"),
-            (1040, "退出"),
-        ]
-        for mid, text in items:
-            if mid == 0:
-                user32.AppendMenuW(hmenu, 0x800, 0, None)
-            else:
-                user32.AppendMenuW(hmenu, 0, mid, text)
-        pt = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
-        user32.SetForegroundWindow(self.hwnd)
-        cmd = user32.TrackPopupMenu(hmenu, 0x0100 | 0x0002 | 0x0080, pt.x, pt.y, 0, self.hwnd, None)
-        user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
-        user32.DestroyMenu(hmenu)
-        if cmd:
-            self._menu_action(cmd)
+        state = {
+            "cfg": self.cfg,
+            "pomo_label": self._pomo_label(),
+            "accessory": self.accessory,
+            "pet_count": self.pet_count,
+            "ball_count": self.ball_count,
+            "push_count": self.push_count,
+        }
+        try:
+            for group in _menu.build_items(state):
+                sub = user32.CreatePopupMenu()
+                for item in group.items:
+                    if item.command is None:
+                        user32.AppendMenuW(sub, MF_SEPARATOR, 0, None)
+                    else:
+                        user32.AppendMenuW(sub, MF_STRING, item.command, item.text)
+                user32.AppendMenuW(hmenu, MF_POPUP | MF_STRING,
+                                   _as_uintptr(sub), group.label)
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(self.hwnd)
+            cmd = user32.TrackPopupMenu(
+                hmenu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                pt.x, pt.y, 0, self.hwnd, None)
+            user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
+            if cmd:
+                self._menu_action(cmd)
+        finally:
+            # DestroyMenu 会递归销毁子菜单，只销毁顶层句柄即可
+            user32.DestroyMenu(hmenu)
 
     def _menu_action(self, cmd):
         if cmd == 1001:
@@ -3165,6 +3190,35 @@ class PetWindow(Pet):
             self.move_to(*self._auto_pos())
         elif cmd == 1040:
             self.quit()
+        elif cmd == _menu.ID_OUTLINE:
+            self.cfg["outline_on"] = not self.cfg.get("outline_on", False)
+            tip = "描边已开启，重启后生效" if self.cfg["outline_on"] else "描边已关闭，重启后生效"
+            self.bubble = {"text": tip, "until": now_t() + 4.0, "kind": "info"}
+        elif cmd in (_menu.ID_FS_ALWAYS, _menu.ID_FS_PEEKER,
+                     _menu.ID_FS_HIDDEN, _menu.ID_FS_DESKTOP):
+            self.cfg["fullscreen_mode"] = {
+                _menu.ID_FS_ALWAYS: _fullscreen.MODE_ALWAYS,
+                _menu.ID_FS_PEEKER: _fullscreen.MODE_PEEKER,
+                _menu.ID_FS_HIDDEN: _fullscreen.MODE_HIDDEN,
+                _menu.ID_FS_DESKTOP: _fullscreen.MODE_DESKTOP,
+            }[cmd]
+            self._sync_fullscreen(now_t())
+            self.bubble = {"text": "全屏时：" + _fullscreen.MODE_LABELS[self.cfg["fullscreen_mode"]],
+                           "until": now_t() + 3.5, "kind": "info"}
+        elif cmd == _menu.ID_FS_EDGE:
+            _, edge = self._fs_config()
+            self.cfg["peeker_edge"] = "left" if edge == "right" else "right"
+            if self._peeker_active:
+                self._place_peeker()
+            self.bubble = {"text": "挂件贴" + ("左边" if self.cfg["peeker_edge"] == "left" else "右边"),
+                           "until": now_t() + 3.0, "kind": "info"}
+        elif cmd == _menu.ID_AMBIENT:
+            self.cfg["ambient_enabled"] = not self.cfg.get("ambient_enabled", True)
+            self.ambient = None
+            self.next_ambient = now_t() + _ambient.next_gap()
+            self.bubble = {"text": ("待机小动作已开启" if self.cfg["ambient_enabled"]
+                                    else "安静模式：不再演待机小动作"),
+                           "until": now_t() + 3.5, "kind": "info"}
         self._save_pos()
         save_config(self.cfg)
 
@@ -3175,8 +3229,16 @@ class PetWindow(Pet):
         # 重建 DIB
         gdi32.DeleteObject(self.dib)
         self._create_dib()
-        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.win_x, self.win_y, self.w, self.h,
+        user32.SetWindowPos(self.hwnd, self._zorder(), self.win_x, self.win_y, self.w, self.h,
                             SWP_NOACTIVATE)
+        if (getattr(self, "_peeker_active", False)
+                and not getattr(self, "_peeker_expanded", False)):
+            self._place_peeker()
+        # desktop 档：上面那次 SetWindowPos 用的是 _zorder()（NOTOPMOST），
+        # 会把窗口从普通层**底部**抬回顶部，破坏"沉到桌面层"的语义。
+        # _apply_zorder() 里才有 NOTOPMOST + BOTTOM 的完整两步，这里补一次。
+        if self._fs_mode == _fullscreen.MODE_DESKTOP:
+            self._apply_zorder()
         save_config(self.cfg)
 
     def quit(self):
@@ -3214,7 +3276,8 @@ def set_autostart(on):
                 except FileNotFoundError:
                     pass
     except Exception:
-        log(traceback.format_exc())
+        _logutil.log_exception("设置开机自启失败",
+                               traceback.format_exc(), key="autostart")
 
 
 def demo_script(pet):
@@ -3247,9 +3310,11 @@ def demo_petting(pet):
     time.sleep(0.6)
     pet.do_belly()
     time.sleep(3.8)
-    pet.ambient = {"kind": "yawn", "t0": now_t(), "dur": 1.5, "lean": 0.0}
-    time.sleep(1.8)
-    pet.ambient = {"kind": "sleepy", "t0": now_t(), "dur": 2.6, "lean": 0.0}
+    for kind, secs in (("yawn", 2.6), ("sleepy", 3.6)):
+        pet.ambient = {"kind": kind, "t0": now_t(),
+                       "dur": _ambient.duration(kind), "lean": 0.0,
+                       "alpha": 0.0, "progress": 0.0}
+        time.sleep(secs)
 
 
 def demo_boards(pet):
@@ -3287,12 +3352,26 @@ def demo_dress_act(pet):
 
 
 def main():
-    ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
-    # 单实例
-    kernel32.CreateMutexW(None, False, "BichonPetSingleInstance")
-    if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+    _logutil.log(f"启动 BichonPet v{APP_VERSION}，DPI 模式："
+                 + _win32.set_dpi_awareness(),
+                 level="INFO", key="app.start")
+    if _win32.MISSING_SYMBOLS:
+        _logutil.log("系统缺少可选 Win32 符号（已自动降级）："
+                     + "; ".join(_win32.MISSING_SYMBOLS),
+                     level="WARN", key="win32.missing")
+    # 单实例：已有一个时不再静默退出，而是把它唤起并叫一声
+    _win32._bind(_win32.kernel32, "CreateMutexW")(
+        None, False, "BichonPetSingleInstance")
+    if _last_error() == ERROR_ALREADY_EXISTS:
+        _win32.wake_existing_window()
         return
     pet = PetWindow()
+    if CONFIG_STATUS.get("repaired"):
+        pet.bubble = {"text": CONFIG_STATUS["message"],
+                      "until": now_t() + 6.0, "kind": "info"}
+    if CONFIG_STATUS.get("migrated"):
+        _logutil.log("已从旧位置迁移：" + "、".join(CONFIG_STATUS["migrated"]),
+                     level="INFO", key="app.migrate")
     if pet.days_away >= 2:
         def _greet():
             time.sleep(2.4)
@@ -3325,7 +3404,13 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        log(traceback.format_exc())
+        _logutil.log_exception("启动失败", traceback.format_exc(), key="app.fatal")
+        # pythonw.exe 没有控制台，尽量用系统消息框把失败告诉用户
+        try:
+            _win32.user32.MessageBoxW(0, "比熊桌宠启动失败，详情见 pet.log",
+                                      "比熊桌宠", 0x10)
+        except Exception:
+            pass
         raise
 
 

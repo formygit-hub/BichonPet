@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8.0
+pyflakes>=3.2
+pyinstaller>=6.0 ; platform_system == "Windows"

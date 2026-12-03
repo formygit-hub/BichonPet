@@ -1,2 +1,5 @@
 Pillow>=9.0
 numpy>=1.21
+
+# 开发/测试/打包依赖见 requirements-dev.txt
+# tkinter 为可选：仅"记一条待办"输入框用到，缺失时自动降级为编辑 todo.txt

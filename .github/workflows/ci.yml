@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Syntax check
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, subprocess, sys
+          files = ["pet.py", "selftest.py"] + sorted(glob.glob("bichon/*.py"))
+          raise SystemExit(subprocess.call([sys.executable, "-m", "py_compile", *files]))
+          PY
+
+      - name: Static check (undefined names / unused imports)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, subprocess, sys
+          files = ["pet.py"] + sorted(glob.glob("bichon/*.py"))
+          raise SystemExit(subprocess.call([sys.executable, "-m", "pyflakes", *files]))
+          PY
+
+      - name: Unit tests
+        run: pytest -q
+
+      - name: Import smoke test
+        run: python -c "import pet; print('pet imported, config keys:', len(pet.CFG))"
